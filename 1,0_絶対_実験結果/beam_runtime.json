@@ -1,0 +1,7 @@
+{
+  "backend": "cuda",
+  "devices_detected": 2,
+  "devices_used": 1,
+  "torch_version": "2.11.0+cu128",
+  "rdkit_version": "2026.09.3"
+}
