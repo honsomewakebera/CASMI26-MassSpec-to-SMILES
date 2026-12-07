@@ -1,0 +1,503 @@
+# ============================================================
+# CASMI26 セル2：コサイン類似度による既知分子検索・未知分子検出
+# 先に2003特徴版の固定セル1を実行｜ニューラルネットの学習なし
+# ============================================================
+import os
+import time
+import json
+import importlib.util
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from scipy import sparse
+from sklearn.model_selection import GroupKFold
+from sklearn.metrics import roc_auc_score
+
+# ============================================================
+# 1. 実験設定
+# ============================================================
+BACKEND = 'auto'                 # ★注目箇所｜TPU → GPU → CPU（KaggleでCPUを選べばCPU）
+N_FOLDS = 3                     # 分子ラベル単位の交差検証｜GroupKFoldの分割数
+SEED = 42                       # 乱数シード｜全6条件で同一の評価対象を使用
+CAL_LABELS = 5000               # 各foldの閾値調整用：既知・未知それぞれのラベル数
+EVAL_LABELS = 10000             # 各foldの最終評価用：既知・未知それぞれのラベル数
+TOP_K = 25                      # 異なる分子ラベルの上位候補数
+SEARCH_MODES = ('mass',)         # ★注目箇所｜'mass'：質量絞り込み、'all'：全DB検索（非常に重い）
+MASS_DA = 0.02                  # 質量許容誤差の下限（Da）｜max(絶対誤差, ppm誤差)
+MASS_PPM = 20.0                 # 相対質量許容誤差（ppm）｜同一adductのprecursorまたはneutral mass
+ABS_WEIGHT = 0.5                # 絶対＋相対の絶対側の重み｜相対側は1-ABS_WEIGHT
+SPARSE_BUILD_ROWS = 16384       # CPU用CSR構築時の読み込み行数｜巨大な密行列を全展開しない
+PAIR_BATCH = 4096               # 1回の計算に含めるスペクトル対数｜TPUは固定shapeにpadding
+QUERY_BATCH = 32                # GPU/TPUで複数queryの候補対をまとめる単位
+PROGRESS_EVERY = 500            # 進捗表示間隔（query数）
+OUT = Path('/kaggle/working/casmi_cosine_cv')
+
+CONDITIONS = ('abs500', 'abs1000', 'rel500', 'rel1000', 'both500', 'both1000')
+# ★注目箇所｜セル1の特徴量配置：基本3列 / 絶対1000列 / 相対1000列
+PARTS = (slice(3,503), slice(503,1003), slice(1003,1503), slice(1503,2003))
+
+
+def get_device():
+    """利用可能なアクセラレータを確認｜autoのみ未利用時に次へ進む。"""
+    if BACKEND not in ('auto','tpu','cuda','cpu'):
+        raise ValueError('BACKEND must be auto/tpu/cuda/cpu')
+    if BACKEND in ('auto','tpu'):
+        try:
+            if importlib.util.find_spec('torch_xla') is None:
+                raise ModuleNotFoundError('torch_xla')
+            os.environ.setdefault('PJRT_DEVICE','TPU')
+            import torch
+            import torch_xla
+            import torch_xla.runtime as xr
+            import torch_xla.core.xla_model as xm
+            if xr.device_type() != 'TPU':
+                raise RuntimeError('TPU is not allocated')
+            device = torch_xla.device() if hasattr(torch_xla,'device') else xm.xla_device()
+            mark = torch_xla.sync if hasattr(torch_xla,'sync') else xm.mark_step
+            v = torch.ones((2,2),device=device)
+            mark()
+            if float((v@v).cpu()[0,0]) != 2:
+                raise RuntimeError('TPU smoke test failed')
+            return 'tpu', device, mark
+        except Exception as exc:
+            print('TPU unavailable:',repr(exc),flush=True)
+            if BACKEND == 'tpu':
+                raise
+    if BACKEND in ('auto','cuda'):
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                raise RuntimeError('CUDA is not allocated')
+            return 'cuda',torch.device('cuda:0'),lambda:None
+        except Exception as exc:
+            print('GPU unavailable:',repr(exc),flush=True)
+            if BACKEND == 'cuda':
+                raise
+    return 'cpu',None,lambda:None  # CPUではPyTorch不要｜SciPyの疎行列を使用
+
+
+def clean(a):
+    # 強度のNaN/inf/負値を0にする｜セル1は非負強度だが異常値にも対応
+    a = np.array(a,dtype=np.float32,order='C',copy=True)
+    a[~np.isfinite(a)] = 0
+    np.maximum(a,0,out=a)
+    return a
+
+
+# ============================================================
+# 2. 分子ラベル単位の分割と、既知queryの取り除き
+# ============================================================
+class LabelRows:
+    def __init__(self,codes):
+        self.order = np.argsort(codes,kind='stable')  # 同じ分子のスペクトル行を連続配置
+        self.count = np.bincount(codes)
+        self.offset = np.r_[0,np.cumsum(self.count)]
+
+    def sample_rows(self,labels,rng):
+        # ★注目箇所｜各ラベルから1スペクトルを無作為抽出（頻出分子の過大評価を防止）
+        offsets = rng.integers(0,self.count[labels])
+        return self.order[self.offset[labels]+offsets]
+
+
+def choose_labels(pool,rng):
+    pool = rng.permutation(pool)
+    if len(pool) < 2:
+        raise ValueError('閾値調整と評価に分けられるラベルが不足')
+    # 少数データでもテスト可能｜不足時は希望比率で分割し、両方に最低1ラベル
+    n = min(len(pool), CAL_LABELS+EVAL_LABELS)
+    ncal = min(CAL_LABELS,max(1,round(n*CAL_LABELS/(CAL_LABELS+EVAL_LABELS))))
+    ncal = min(n-1,ncal)
+    neval = min(EVAL_LABELS,n-ncal)
+    return pool[:ncal],pool[ncal:ncal+neval]
+
+
+def make_fold(train,val,codes,label_rows,fold):
+    rng = np.random.default_rng(SEED+fold)
+    known_pool = np.unique(codes[train])
+    known_pool = known_pool[label_rows.count[known_pool]>=2]  # queryを抜いてもDBに同一分子が残る条件
+    unknown_pool = np.unique(codes[val])                     # ★注目箇所｜この分子群はDBから全行除外
+    kc,ke = choose_labels(known_pool,rng)
+    uc,ue = choose_labels(unknown_pool,rng)
+    chunks = []
+    for split,known,labels in [('cal',True,kc),('cal',False,uc),('eval',True,ke),('eval',False,ue)]:
+        rows = label_rows.sample_rows(labels,rng)
+        chunks.append(pd.DataFrame({'fold':fold,'split':split,'known':known,'query_row':rows,'true_code':labels}))
+    queries = pd.concat(chunks,ignore_index=True)
+    # 閾値調整・評価の分子ラベルは互いに重複しない（fold内）
+    assert queries.true_code.is_unique and queries.query_row.is_unique
+    held = np.zeros(len(codes),dtype=bool)
+    held[queries.query_row.to_numpy()] = True
+    db = train[~held[train]]   # ★注目箇所｜既知queryもDBから除外（自己一致を禁止）
+    db_labels = np.bincount(codes[db],minlength=len(label_rows.count))
+    assert np.all(db_labels[queries.loc[queries.known,'true_code']] > 0)
+    assert np.all(db_labels[queries.loc[~queries.known,'true_code']] == 0)
+    assert not held[db].any()
+    return db,queries
+
+
+# ============================================================
+# 3. 質量による検索候補の選択
+# ============================================================
+class MassIndex:
+    def __init__(self,X,db,missing_adduct):
+        self.X,self.db,self.missing_adduct = X,db,missing_adduct
+        base = np.asarray(X[db,:3])  # 基本3特徴のみ取得（類似度のベクトルには混ぜない）
+        self.neutral = self.make_index(db,base[:,2])
+        self.precursor = {}
+        for a in np.unique(base[:,1][np.isfinite(base[:,1])]):
+            if a < 0 or int(a) == missing_adduct:
+                continue
+            mask = base[:,1] == a
+            self.precursor[int(a)] = self.make_index(db[mask],base[mask,0])
+
+    @staticmethod
+    def make_index(rows,masses):
+        valid = np.isfinite(masses)&(masses>0)
+        masses,rows = masses[valid],rows[valid]
+        order = np.argsort(masses)
+        return masses[order],rows[order]
+
+    @staticmethod
+    def lookup(index,mass):
+        if index is None or not np.isfinite(mass) or mass<=0:
+            return np.empty(0,dtype=np.int64)
+        masses,rows = index
+        tol = max(MASS_DA,abs(float(mass))*MASS_PPM*1e-6)
+        # 二分探索｜許容範囲の質量を持つDB行だけ抽出
+        left = np.searchsorted(masses,float(mass)-tol,side='left')
+        right = np.searchsorted(masses,float(mass)+tol,side='right')
+        return rows[left:right]
+
+    def candidates(self,row,mode):
+        if mode == 'all':
+            return self.db      # 全DB行検索｜時間・計算量が非常に大きい
+        p,a,n = self.X[row,:3]
+        same = self.lookup(self.precursor.get(int(a)) if np.isfinite(a) else None,p)
+        neutral = self.lookup(self.neutral,n)
+        # ★注目箇所｜同一adductのprecursor一致 OR 補正済みneutral mass一致
+        # どちらの質量も利用不可なら候補なし｜別の条件で密かに全件検索しない
+        return np.union1d(same,neutral)
+
+
+# ============================================================
+# 4. 4ブロックから6条件のコサイン類似度を計算
+# ============================================================
+def cos_from_parts(dot,qn,dn):
+    # dot,qn,dnのshape=(候補対数,4)｜各ブロックの内積・二乗ノルム
+    def calc(ids):
+        d = dot[:,ids].sum(axis=1)
+        a = qn[:,ids].sum(axis=1)
+        b = dn[:,ids].sum(axis=1)
+        valid = (a>0)&(b>0)
+        den = np.sqrt(a)*np.sqrt(b)
+        s = np.divide(d,den,out=np.zeros_like(d),where=valid)
+        return np.clip(s,0,1),valid
+    a5,av5 = calc([0]); a10,av10 = calc([0,1])
+    r5,rv5 = calc([2]); r10,rv10 = calc([2,3])
+    # ★注目箇所｜両方：絶対・相対の個別コサインの等重み平均（既定値）
+    # 一方がゼロならその項は0、両方とも比較不能なら無効（-1）
+    both5 = ABS_WEIGHT*a5+(1-ABS_WEIGHT)*r5
+    both10 = ABS_WEIGHT*a10+(1-ABS_WEIGHT)*r10
+    bv5 = ((ABS_WEIGHT>0)&av5)|((ABS_WEIGHT<1)&rv5)
+    bv10 = ((ABS_WEIGHT>0)&av10)|((ABS_WEIGHT<1)&rv10)
+    vals = np.column_stack([a5,a10,r5,r10,both5,both10])
+    valid = np.column_stack([av5,av10,rv5,rv10,bv5,bv10])
+    return np.where(valid,vals,-1).astype(np.float32)
+
+
+class CPUSparse:
+    def __init__(self,X):
+        # ★注目箇所｜疎なスペクトルを4つのCSRへ変換、二乗ノルムを一度だけ計算
+        self.X = X
+        n = len(X)
+        chunks = [[] for _ in PARTS]
+        self.norm2 = np.empty((n,4),dtype=np.float32)
+        for start in range(0,n,SPARSE_BUILD_ROWS):
+            end = min(start+SPARSE_BUILD_ROWS,n)
+            for j,sl in enumerate(PARTS):
+                a = clean(X[start:end,sl])
+                self.norm2[start:end,j] = np.einsum('ij,ij->i',a,a)
+                chunks[j].append(sparse.csr_matrix(a))
+            if start%(SPARSE_BUILD_ROWS*16)==0:
+                print('CSR BUILD',end,'/',n,flush=True)
+        self.mats = []
+        for j in range(4):
+            m = sparse.vstack(chunks[j],format='csr',dtype=np.float32)
+            self.mats.append(m)
+            chunks[j].clear()
+        size = sum(m.data.nbytes+m.indices.nbytes+m.indptr.nbytes for m in self.mats)
+        print(f'CSR FINISHED: {size/1024**2:.1f} MiB',flush=True)
+
+    def score(self,q,rows):
+        # 疎行列×query列ベクトル｜各候補との内積を一括計算
+        dots = np.column_stack([m[rows] @ clean(self.X[q,sl]) for m,sl in zip(self.mats,PARTS)])
+        qn = np.broadcast_to(self.norm2[q],dots.shape)
+        return cos_from_parts(dots,qn,self.norm2[rows])
+
+
+class Accelerator:
+    def __init__(self,X,kind,device,mark):
+        import torch
+        self.torch,self.X,self.kind,self.device,self.mark = torch,X,kind,device,mark
+
+    def score(self,qrows,rows):
+        # 1デバイスのベクトル演算｜TPUのみ最終batchも固定shapeへpadding（再コンパイル抑制）
+        torch = self.torch
+        n = len(rows)
+        a,b = clean(self.X[qrows,3:]),clean(self.X[rows,3:])
+        if self.kind=='tpu' and n<PAIR_BATCH:
+            a=np.pad(a,((0,PAIR_BATCH-n),(0,0)))
+            b=np.pad(b,((0,PAIR_BATCH-n),(0,0)))
+        with torch.no_grad():
+            a=torch.from_numpy(a).to(self.device).reshape(-1,4,500)
+            b=torch.from_numpy(b).to(self.device).reshape(-1,4,500)
+            stats=torch.cat([(a*b).sum(-1),(a*a).sum(-1),(b*b).sum(-1)],dim=1)
+            self.mark()
+            z=stats.cpu().numpy()[:n]
+        return cos_from_parts(z[:,:4],z[:,4:8],z[:,8:])
+
+
+# ============================================================
+# 5. 同一分子の複数スペクトルをmax集約し、上位25分子を検索
+# ============================================================
+def merge_top(old,labels,scores):
+    # ★注目箇所｜分子ごとの最大類似度、同点時はラベルID昇順で固定
+    # 前chunkの上位Kと現chunk全体を統合すれば、全候補の上位Kを保持できる
+    ok = scores>=0
+    if not ok.any():
+        return old
+    labels=np.r_[old[0],labels[ok]]
+    scores=np.r_[old[1],scores[ok]]
+    u,inv=np.unique(labels,return_inverse=True)
+    maxscore=np.full(len(u),-1,dtype=np.float32)
+    np.maximum.at(maxscore,inv,scores)
+    order=np.lexsort((u,-maxscore))[:TOP_K]
+    return u[order],maxscore[order]
+
+
+def empty_top():
+    return [(np.empty(0,dtype=np.int64),np.empty(0,dtype=np.float32)) for _ in CONDITIONS]
+
+
+def update_top(top,labels,scores):
+    for j in range(len(CONDITIONS)):
+        top[j]=merge_top(top[j],labels,scores[:,j])
+
+
+def candidate_info(rows,codes,true_code):
+    u=np.unique(codes[rows])
+    return len(rows),len(u),bool(np.any(u==true_code))
+
+
+def search_cpu(engine,index,q,mode,codes):
+    rows=index.candidates(int(q.query_row),mode)
+    info=candidate_info(rows,codes,q.true_code)
+    top=empty_top()
+    for i in range(0,len(rows),PAIR_BATCH):
+        rr=rows[i:i+PAIR_BATCH]
+        update_top(top,codes[rr],engine.score(int(q.query_row),rr))
+    return top,info
+
+
+def search_accel(engine,index,queries,mode,codes):
+    # 複数queryの候補対を固定容量バッファに詰めてまとめて計算｜全組合せをRAMに作らない
+    tops=[empty_top() for _ in queries]
+    infos=[]
+    qb=np.empty(PAIR_BATCH,dtype=np.int64)
+    db=np.empty(PAIR_BATCH,dtype=np.int64)
+    owners=np.empty(PAIR_BATCH,dtype=np.int32)
+    used=0
+    def flush(n):
+        if n==0:
+            return
+        sc=engine.score(qb[:n],db[:n])
+        own=owners[:n]
+        edges=np.r_[0,np.flatnonzero(own[1:]!=own[:-1])+1,n]
+        for lo,hi in zip(edges[:-1],edges[1:]):
+            update_top(tops[int(own[lo])],codes[db[lo:hi]],sc[lo:hi])
+    for j,q in enumerate(queries):
+        rows=index.candidates(int(q.query_row),mode)
+        infos.append(candidate_info(rows,codes,q.true_code))
+        i=0
+        while i<len(rows):
+            k=min(PAIR_BATCH-used,len(rows)-i)
+            qb[used:used+k]=q.query_row
+            db[used:used+k]=rows[i:i+k]
+            owners[used:used+k]=j
+            used+=k; i+=k
+            if used==PAIR_BATCH:
+                flush(used); used=0
+    flush(used)
+    return list(zip(tops,infos))
+
+
+def result_rows(q,top,info,mode):
+    ns,nl,available=info
+    for condition,(labels,scores) in zip(CONDITIONS,top):
+        matches=np.flatnonzero(labels==q.true_code)
+        rank=int(matches[0])+1 if len(matches) else 0
+        yield dict(fold=q.fold,split=q.split,known=q.known,query_row=q.query_row,true_code=q.true_code,
+                   search_mode=mode,condition=condition,n_candidate_spectra=ns,n_candidate_labels=nl,
+                   true_in_candidates=available,best_code=int(labels[0]) if len(labels) else -1,
+                   best_score=float(scores[0]) if len(scores) else -1.0,rank_at25=rank,
+                   rr25=1/rank if rank else 0.0,recall25=rank>0,top1_exact=rank==1)
+
+
+def run_search(engine,kind,index,queries,mode,codes):
+    results=[]
+    qs=list(queries.itertuples(index=False))
+    start=time.monotonic()
+    next_log=PROGRESS_EVERY
+    for i in range(0,len(qs),QUERY_BATCH):
+        batch=qs[i:i+QUERY_BATCH]
+        if kind=='cpu':
+            found=[search_cpu(engine,index,q,mode,codes) for q in batch]
+        else:
+            found=search_accel(engine,index,batch,mode,codes)
+        for q,(top,info) in zip(batch,found):
+            results.extend(result_rows(q,top,info,mode))
+        done=i+len(batch)
+        if done>=next_log or done==len(qs):
+            print(f'FOLD {batch[0].fold} {mode}: {done}/{len(qs)} queries, {time.monotonic()-start:.1f}s',flush=True)
+            next_log=(done//PROGRESS_EVERY+1)*PROGRESS_EVERY
+    return pd.DataFrame(results),time.monotonic()-start
+
+
+# ============================================================
+# 6. 閾値をcalのみで選択し、独立evalへ適用
+# ============================================================
+def choose_threshold(cal):
+    # ★注目箇所｜既知/未知のbalanced accuracy最大化（正しい分子IDかは別評価）
+    # best_score=-1は候補なし/全ゼロ等なので、どの閾値でもNullとする
+    known=cal.known.to_numpy(dtype=bool)
+    scores=cal.best_score.to_numpy(dtype=float)
+    nk,nu=int(known.sum()),int((~known).sum())
+    if nk==0 or nu==0:
+        raise ValueError('cal requires known and unknown')
+    valid=scores>=0
+    s,k=scores[valid],known[valid]
+    order=np.argsort(-s,kind='stable'); s,k=s[order],k[order]
+    # 全拒否を含め、実際に判定が変わる各score境界を検査｜同点なら高い閾値
+    if len(s)==0:
+        return 1.000001,0.5
+    ends=np.r_[np.flatnonzero(s[:-1]!=s[1:]),len(s)-1]
+    tpr=np.cumsum(k)[ends]/nk
+    fpr=np.cumsum(~k)[ends]/nu
+    ba=np.r_[0.5,(tpr+1-fpr)/2]
+    thresholds=np.r_[1.000001,s[ends]]
+    best=int(np.argmax(ba))
+    return float(thresholds[best]),float(ba[best])
+
+
+def evaluate(results,search_seconds):
+    metrics=[]; details=[]
+    for (mode,condition),g in results.groupby(['search_mode','condition'],sort=False):
+        cal=g[g.split=='cal']
+        threshold,cal_ba=choose_threshold(cal)
+        d=g.copy()
+        d['threshold']=threshold
+        d['accepted']=(d.best_score>=0)&(d.best_score>=threshold)
+        d['pred_code']=np.where(d.accepted,d.best_code,-1)  # -1：Null（未知と判定）
+        d['output_correct']=np.where(d.known,d.pred_code==d.true_code,~d.accepted)
+        e=d[d.split=='eval']; k=e[e.known]; u=e[~e.known]
+        kr=float(k.accepted.mean()); ur=float((~u.accepted).mean())
+        ka=float(k.output_correct.mean())
+        metrics.append(dict(fold=int(e.fold.iloc[0]),search_mode=mode,condition=condition,threshold=threshold,
+            cal_balanced_accuracy=cal_ba,n_cal_known=int(cal.known.sum()),n_cal_unknown=int((~cal.known).sum()),
+            n_known=len(k),n_unknown=len(u),known_accept_rate=kr,unknown_reject_rate=ur,
+            unknown_false_accept_rate=1-ur,known_false_reject_rate=1-kr,
+            detection_balanced_accuracy=(kr+ur)/2,roc_auc=roc_auc_score(e.known,e.best_score),
+            known_top1_exact=float(k.top1_exact.mean()),known_correct_accept_rate=ka,
+            end_to_end_balanced_accuracy=(ka+ur)/2,known_mrr25=float(k.rr25.mean()),
+            known_recall25=float(k.recall25.mean()),known_candidate_recall=float(k.true_in_candidates.mean()),
+            known_valid_score_rate=float((k.best_score>=0).mean()),unknown_valid_score_rate=float((u.best_score>=0).mean()),
+            mean_candidate_spectra=float(e.n_candidate_spectra.mean()),mean_candidate_labels=float(e.n_candidate_labels.mean()),
+            search_seconds_all_six=search_seconds))
+        details.append(d)
+    return pd.DataFrame(metrics),pd.concat(details,ignore_index=True)
+
+
+def atomic_csv(df,path):
+    tmp=path.with_suffix(path.suffix+'.tmp')
+    df.to_csv(tmp,index=False)
+    os.replace(tmp,path)
+
+
+def save_summary(metrics):
+    all_metrics=pd.concat(metrics,ignore_index=True)
+    atomic_csv(all_metrics,OUT/'fold_metrics.csv')
+    cols=[c for c in all_metrics.select_dtypes(include='number').columns if c!='fold']
+    summary=all_metrics.groupby(['search_mode','condition'],sort=False)[cols].agg(['mean','std'])
+    summary.columns=['_'.join(c) for c in summary.columns]
+    summary=summary.reset_index()
+    summary.insert(2,'folds_completed',all_metrics.groupby(['search_mode','condition'],sort=False).size().to_numpy())
+    atomic_csv(summary,OUT/'cv_summary.csv')
+    return all_metrics
+
+
+# ============================================================
+# 7. 実行｜全fold・全6条件で同じqueryとDBを共有
+# ============================================================
+def main():
+    assert all(k in globals() for k in ('x_train','y_train','top_mz1000','top_loss1000','adduct_categories')), '先に2003特徴版のセル1を実行'
+    X=x_train
+    assert X.shape==(len(y_train),2003) and len(top_mz1000)==len(top_loss1000)==1000
+    assert N_FOLDS>=2 and CAL_LABELS>0 and EVAL_LABELS>0 and TOP_K>0
+    assert MASS_DA>=0 and MASS_PPM>=0 and 0<=ABS_WEIGHT<=1
+    assert SEARCH_MODES and set(SEARCH_MODES)<= {'mass','all'} and len(set(SEARCH_MODES))==len(SEARCH_MODES)
+    assert min(SPARSE_BUILD_ROWS,PAIR_BATCH,QUERY_BATCH,PROGRESS_EVERY)>0
+    OUT.mkdir(parents=True,exist_ok=True)
+    if (OUT/'config.json').exists():
+        raise RuntimeError(f'{OUT} に既存実験あり。上書き防止のため別のOUTを指定するか、旧結果を保存してから削除してください。')
+    codes,labels=pd.factorize(pd.Series(y_train,dtype='string'),sort=True)
+    if (codes<0).any() or any(str(v).strip()=='' for v in labels):
+        raise ValueError('y_trainに欠損/空SMILESあり')
+    codes=codes.astype(np.int32)
+    kind,device,mark=get_device()
+    print('DEVICE:',kind,device,'｜labels:',len(labels),flush=True)
+    config=dict(backend_requested=BACKEND,backend_used=kind,folds=N_FOLDS,seed=SEED,cal_labels=CAL_LABELS,
+        eval_labels=EVAL_LABELS,top_k=TOP_K,search_modes=list(SEARCH_MODES),mass_da=MASS_DA,mass_ppm=MASS_PPM,
+        abs_weight=ABS_WEIGHT,conditions=list(CONDITIONS),n_rows=len(X),n_labels=len(labels),
+        selection='one random spectrum per distinct label; cal/eval disjoint within fold',
+        bin_selection='fixed cell1 global top1000; not refit per fold',
+        ranking='max spectrum cosine per label; tie ascending label code',
+        missing_score=-1,null_code=-1)
+    (OUT/'config.json').write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding='utf-8')
+    atomic_csv(pd.DataFrame({'label_code':np.arange(len(labels)),'smiles':labels}),OUT/'label_map.csv')
+    atomic_csv(pd.DataFrame({'rank':np.arange(1,1001),'abs_mz':top_mz1000,'rel_loss':top_loss1000}),OUT/'feature_bins.csv')
+    start=time.monotonic()
+    engine=CPUSparse(X) if kind=='cpu' else Accelerator(X,kind,device,mark)
+    lr=LabelRows(codes)
+    metrics=[]
+    missing=list(adduct_categories).index('__MISSING__') if '__MISSING__' in adduct_categories else -1
+    # GroupKFold｜未知側は分子単位で完全に未登録、既知側はqueryのみ除外してDBへ
+    for fold,(train,val) in enumerate(GroupKFold(n_splits=N_FOLDS).split(np.empty((len(X),0)),groups=codes),1):
+        db,queries=make_fold(train,val,codes,lr,fold)
+        fold_dir=OUT/f'fold_{fold}'; fold_dir.mkdir(exist_ok=True)
+        atomic_csv(queries,fold_dir/'query_split.csv')
+        # DB行番号も記録｜再現・リーク確認用（全特徴量は保存しない）
+        np.save(fold_dir/'database_rows.npy',db.astype(np.int32))
+        print('FOLD',fold,'DB spectra:',len(db),'DB labels:',len(np.unique(codes[db])),
+              'query counts:',queries.groupby(['split','known']).size().to_dict(),flush=True)
+        index=MassIndex(X,db,missing) if 'mass' in SEARCH_MODES else None
+        if index is None:
+            # all専用時は質量索引を構築しない
+            class AllIndex:
+                def candidates(self,row,mode): return db
+            index=AllIndex()
+        for mode in SEARCH_MODES:
+            if mode=='all':
+                print('WARNING: full DB search; potentially extremely slow on CPU',flush=True)
+            results,seconds=run_search(engine,kind,index,queries,mode,codes)
+            fm,details=evaluate(results,seconds)
+            atomic_csv(details,fold_dir/f'{mode}_per_query.csv')
+            atomic_csv(fm,fold_dir/f'{mode}_metrics.csv')
+            metrics.append(fm); save_summary(metrics)
+            print(fm[['condition','roc_auc','known_top1_exact','known_correct_accept_rate','unknown_reject_rate','known_mrr25','known_candidate_recall']].to_string(index=False),flush=True)
+        del index
+    (OUT/'runtime.json').write_text(json.dumps({'backend':kind,'seconds':time.monotonic()-start,'folds_completed':N_FOLDS},indent=2),encoding='utf-8')
+    print('FINISHED',OUT,flush=True)
+
+
+if __name__=='__main__':
+    main()
